@@ -8,6 +8,7 @@ MOVE PHASE  : ← → to move tank | ENTER to switch to aim
 AIM  PHASE  : ↑ ↓ to adjust angle | ← → to adjust power
               TAB / Q  to cycle ammo type forward / backward
               ENTER    to fire
+GLOBAL      : F11 toggle fullscreen
 """
 
 import pygame
@@ -31,7 +32,7 @@ MAX_POWER    = 100
 MOVES_PER_TURN = 180         # pixels of movement per turn
 MOVE_SPEED   = 3             # pixels / frame while key held
 WINS_TO_WIN  = 3             # rounds to win the match
-HUD_H        = 110           # HUD panel height at bottom
+HUD_H        = 170           # HUD panel height at bottom
 
 # AI tuning
 AI_ENGAGE_DIST = 420   # pixels; Hard AI repositions if further than this from the target
@@ -49,10 +50,10 @@ YELLOW     = (255, 220,   0)
 ORANGE     = (255, 140,   0)
 DARK_GRAY  = ( 30,  30,  30)
 GRAY       = (110, 110, 110)
-SKY_TOP    = ( 15,  20,  60)
-SKY_BOT    = ( 60, 110, 190)
-DIRT_COL   = ( 90,  55,  25)
-GRASS_COL  = ( 30, 120,  30)
+SKY_TOP    = ( 10,  16,  42)
+SKY_BOT    = ( 68,  86, 142)
+DIRT_COL   = ( 78,  50,  22)
+GRASS_COL  = ( 42,  96,  28)
 PANEL_COL  = (  0,   0,   0, 180)
 
 PLAYER_COLORS = [
@@ -61,6 +62,26 @@ PLAYER_COLORS = [
     ( 80, 240,  80),   # green
     (230, 180,  30),   # gold
 ]
+
+
+def _clamp_channel(value: float) -> int:
+    return max(0, min(255, int(value)))
+
+
+def mix_color(a: Tuple[int, int, int], b: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
+    return (
+        _clamp_channel(a[0] + (b[0] - a[0]) * t),
+        _clamp_channel(a[1] + (b[1] - a[1]) * t),
+        _clamp_channel(a[2] + (b[2] - a[2]) * t),
+    )
+
+
+def scale_color(color: Tuple[int, int, int], factor: float) -> Tuple[int, int, int]:
+    return (
+        _clamp_channel(color[0] * factor),
+        _clamp_channel(color[1] * factor),
+        _clamp_channel(color[2] * factor),
+    )
 
 # ── Enums ─────────────────────────────────────────────────────────────────────
 class GameState(Enum):
@@ -131,6 +152,16 @@ AMMO_DESC = {
     AmmoType.SHIELD:   "Absorbs next hit, x2",
 }
 
+AMMO_ICON = {
+    AmmoType.STANDARD: "◆",
+    AmmoType.HEAVY:    "◈",
+    AmmoType.CLUSTER:  "✦",
+    AmmoType.BOUNCER:  "◣",
+    AmmoType.NAPALM:   "✹",
+    AmmoType.NUKE:     "☢",
+    AmmoType.SHIELD:   "✚",
+}
+
 class AIDiff(Enum):
     EASY   = "Easy"
     MEDIUM = "Medium"
@@ -170,20 +201,74 @@ class Terrain:
         return self.heights[max(0, min(self.width - 1, int(x)))]
 
     def create_crater(self, cx: int, cy: int, radius: int):
+        rim: List[Tuple[int, int]] = []   # (x, original_h) before digging
         for x in range(max(0, cx - radius), min(self.width, cx + radius + 1)):
             d = abs(x - cx)
             if d <= radius:
-                depth = int(math.sqrt(max(0, radius ** 2 - d ** 2)) * 0.75)
-                self.heights[x] = min(self.height - 8, self.heights[x] + depth)
+                orig = self.heights[x]
+                depth = int(math.sqrt(max(0, radius ** 2 - d ** 2)) * 0.85)
+                self.heights[x] = min(self.height - 8, orig + depth)
+                rim.append((x, orig))
+        # Smooth the crater walls (2 passes)
+        for _ in range(3):
+            for x in range(max(1, cx - radius - 3), min(self.width - 1, cx + radius + 4)):
+                self.heights[x] = (self.heights[x - 1] + self.heights[x] + self.heights[x + 1]) // 3
+        # Clamp floor
+        lo = int(self.height * 0.15)
+        for x in range(max(0, cx - radius - 4), min(self.width, cx + radius + 5)):
+            self.heights[x] = max(lo, min(self.height - 8, self.heights[x]))
 
     def draw(self, surface: pygame.Surface):
-        pts = [(0, self.height)]
+        play_h = self.height
+        top_pts: List[Tuple[int, int]] = []
+        shadow_pts: List[Tuple[int, int]] = [(0, self.height)]
+        rock_pts: List[Tuple[int, int]] = [(0, self.height)]
+        pts: List[Tuple[int, int]] = [(0, self.height)]
         for x, h in enumerate(self.heights):
             pts.append((x, h))
+            top_pts.append((x, max(0, h - 18)))
+            shadow_pts.append((x, min(play_h, h + 20)))
+            rock_pts.append((x, min(play_h, h + 44)))
         pts.append((self.width, self.height))
+        shadow_pts.append((self.width, self.height))
+        rock_pts.append((self.width, self.height))
+        top_band = [(0, self.height)] + top_pts + [(self.width, self.height)]
+
+        # Deep rock layer – only visible in craters
+        rock_col = mix_color(DIRT_COL, (58, 50, 40), 0.55)
+        pygame.draw.polygon(surface, rock_col, rock_pts)
+
+        pygame.draw.polygon(surface, scale_color(DIRT_COL, 0.60), shadow_pts)
         pygame.draw.polygon(surface, DIRT_COL, pts)
+        pygame.draw.polygon(surface, mix_color(DIRT_COL, (172, 118, 70), 0.36), top_band)
+
+        # Scattered rocks / pebbles
+        for x in range(0, self.width, 14):
+            h = self.heights[x]
+            pebble = mix_color(DIRT_COL, (130, 115, 98), 0.40)
+            pygame.draw.circle(surface, pebble, (x, min(self.height - 6, h + 18 + (x // 14) % 10)), 2)
+
+        # Crater edge highlight – steep slope detection
+        for x in range(2, self.width - 2):
+            drop = self.heights[x + 1] - self.heights[x - 1]
+            if abs(drop) > 10:
+                rim_y = self.heights[x]
+                rim_col = mix_color(DIRT_COL, (220, 200, 168), 0.5 * min(1.0, abs(drop) / 24))
+                pygame.draw.circle(surface, rim_col, (x, rim_y), 2)
+
         for x in range(1, self.width):
-            pygame.draw.line(surface, GRASS_COL, (x - 1, self.heights[x - 1]), (x, self.heights[x]), 3)
+            prev_h = self.heights[x - 1]
+            cur_h = self.heights[x]
+            # Only draw grass on relatively flat areas (drop < 14px/px = steep crater wall)
+            slope = abs(cur_h - prev_h)
+            if slope < 14:
+                pygame.draw.line(surface, scale_color(GRASS_COL, 0.6), (x - 1, prev_h + 3), (x, cur_h + 3), 6)
+                pygame.draw.line(surface, GRASS_COL, (x - 1, prev_h), (x, cur_h), 4)
+                pygame.draw.line(surface, mix_color(GRASS_COL, WHITE, 0.32), (x - 1, prev_h - 2), (x, cur_h - 2), 2)
+            else:
+                # Exposed bare soil on crater walls
+                soil_col = mix_color(DIRT_COL, (160, 130, 90), 0.38)
+                pygame.draw.line(surface, soil_col, (x - 1, prev_h), (x, cur_h), 3)
 
     def flat_x(self, center_x: int, band: int = 50) -> Tuple[int, int]:
         cx = max(band // 2, min(self.width - band // 2, center_x))
@@ -318,31 +403,83 @@ class Tank:
     # ── draw ──────────────────────────────────────────────────────────────────
     def draw(self, surf: pygame.Surface, active: bool, fonts):
         small_font = fonts["small"]
+        hull_col = self.color
+        hull_dark = scale_color(hull_col, 0.58)
+        hull_mid = scale_color(hull_col, 0.82)
+        hull_light = mix_color(hull_col, WHITE, 0.28)
+        metal_dark = (46, 52, 58)
+        metal_mid = (86, 94, 102)
+        metal_light = (160, 170, 178)
+        r = self.rect
+        track_rect = pygame.Rect(int(self.x) - self.W // 2 - 4, int(self.y) - 8, self.W + 8, 12)
 
         # Shield
         if self.shield_active:
-            pygame.draw.circle(surf, (80, 160, 255), (int(self.x), int(self.y) - self.H // 2), 38, 3)
+            shield_center = (int(self.x), int(self.y) - self.H // 2)
+            pygame.draw.circle(surf, (110, 190, 255), shield_center, 40, 2)
+            pygame.draw.circle(surf, (70, 140, 255), shield_center, 34, 3)
+            pygame.draw.arc(surf, WHITE, (shield_center[0] - 28, shield_center[1] - 28, 56, 56), 0.5, 2.2, 2)
 
-        # Body
-        r = self.rect
-        pygame.draw.rect(surf, self.color, r, border_radius=5)
-        pygame.draw.rect(surf, BLACK, r, 2, border_radius=5)
+        # Ground shadow
+        pygame.draw.ellipse(surf, (18, 18, 18), (track_rect.x - 2, track_rect.y + 9, track_rect.w + 4, 8))
+
+        # Tracks
+        pygame.draw.rect(surf, metal_dark, track_rect, border_radius=6)
+        inner_track = track_rect.inflate(-6, -4)
+        pygame.draw.rect(surf, metal_mid, inner_track, border_radius=5)
+        for wheel_x in range(track_rect.left + 8, track_rect.right - 4, 10):
+            center = (wheel_x, track_rect.centery + 1)
+            pygame.draw.circle(surf, (34, 36, 40), center, 5)
+            pygame.draw.circle(surf, metal_light, center, 3)
+
+        # Hull
+        hull_pts = [
+            (r.left + 2, r.bottom - 1),
+            (r.left + 7, r.top + 5),
+            (r.right - 8, r.top + 3),
+            (r.right - 2, r.bottom - 2),
+        ]
+        pygame.draw.polygon(surf, hull_dark, [(x, y + 4) for x, y in hull_pts])
+        pygame.draw.polygon(surf, hull_mid, hull_pts)
+        upper_hull = [
+            (r.left + 8, r.top + 4),
+            (r.left + 16, r.top + 1),
+            (r.right - 12, r.top + 1),
+            (r.right - 7, r.top + 8),
+            (r.left + 9, r.top + 9),
+        ]
+        pygame.draw.polygon(surf, hull_light, upper_hull)
+        pygame.draw.polygon(surf, BLACK, hull_pts, 2)
+
+        visor = pygame.Rect(r.centerx - 8, r.top + 6, 16, 5)
+        pygame.draw.rect(surf, (210, 235, 255), visor, border_radius=2)
+        pygame.draw.rect(surf, BLACK, visor, 1, border_radius=2)
 
         # Turret dome
         tc = (int(self.x), int(self.y) - self.H)
-        pygame.draw.circle(surf, self.color, tc, 14)
+        pygame.draw.circle(surf, hull_dark, (tc[0], tc[1] + 2), 15)
+        pygame.draw.circle(surf, hull_mid, tc, 14)
+        pygame.draw.circle(surf, hull_light, (tc[0] - 3, tc[1] - 3), 9)
         pygame.draw.circle(surf, BLACK, tc, 14, 2)
+        pygame.draw.circle(surf, (235, 240, 245), (tc[0] - 4, tc[1] - 5), 3)
 
         # Barrel
         tip  = self.barrel_tip()
         base = self.barrel_base()
-        pygame.draw.line(surf, (50, 50, 50), (int(base[0]), int(base[1])), (int(tip[0]), int(tip[1])), 6)
-        pygame.draw.line(surf, GRAY,        (int(base[0]), int(base[1])), (int(tip[0]), int(tip[1])), 4)
+        base_pt = (int(base[0]), int(base[1]))
+        tip_pt = (int(tip[0]), int(tip[1]))
+        pygame.draw.line(surf, metal_dark, base_pt, tip_pt, 8)
+        pygame.draw.line(surf, metal_mid, base_pt, tip_pt, 5)
+        muzzle_back = (
+            int(tip[0] - math.cos(math.radians(self.angle if self.facing == 1 else 180 - self.angle)) * 5),
+            int(tip[1] + math.sin(math.radians(self.angle if self.facing == 1 else 180 - self.angle)) * 5),
+        )
+        pygame.draw.line(surf, metal_light, base_pt, muzzle_back, 2)
+        pygame.draw.circle(surf, (26, 28, 31), tip_pt, 4)
+        pygame.draw.circle(surf, metal_light, muzzle_back, 3, 1)
 
-        # Tracks
-        pygame.draw.rect(surf, (50, 50, 50),
-                         (int(self.x) - self.W // 2 - 3, int(self.y) - 7, self.W + 6, 9),
-                         border_radius=4)
+        for rivet_x in range(r.left + 8, r.right - 5, 10):
+            pygame.draw.circle(surf, metal_light, (rivet_x, r.bottom - 5), 2)
 
         # HP bar (above tank)
         bw, bh = 52, 9
@@ -503,99 +640,167 @@ class AIController:
 
 
 # ── HUD helpers ───────────────────────────────────────────────────────────────
+def draw_panel_box(surf: pygame.Surface, rect: pygame.Rect,
+                   fill=(11, 20, 42, 168), border=(63, 99, 156), glow=(90, 168, 255, 38)):
+    glow_surf = pygame.Surface((rect.w + 18, rect.h + 18), pygame.SRCALPHA)
+    pygame.draw.rect(glow_surf, glow, glow_surf.get_rect(), border_radius=12)
+    surf.blit(glow_surf, (rect.x - 9, rect.y - 9))
+
+    panel = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+    pygame.draw.rect(panel, fill, panel.get_rect(), border_radius=10)
+    pygame.draw.rect(panel, border, panel.get_rect(), 1, border_radius=10)
+    surf.blit(panel, rect.topleft)
+
+
+def draw_meter(surf: pygame.Surface, rect: pygame.Rect, value: float,
+               left_color: Tuple[int, int, int], right_color: Tuple[int, int, int],
+               back=(14, 22, 44), edge=(42, 63, 102)):
+    pygame.draw.rect(surf, back, rect, border_radius=3)
+    pygame.draw.rect(surf, edge, rect, 1, border_radius=3)
+    filled = max(0, min(rect.w, int(rect.w * value)))
+    if filled <= 0:
+        return
+    for dx in range(filled):
+        t = dx / max(1, rect.w - 1)
+        col = mix_color(left_color, right_color, t)
+        pygame.draw.line(surf, col, (rect.x + dx, rect.y + 1), (rect.x + dx, rect.bottom - 2))
+
+
+def draw_player_card(surf: pygame.Surface, rect: pygame.Rect, player: Tank,
+                     align_right: bool, active: bool, fonts):
+    title_font = fonts["med"]
+    value_font = fonts["normal"]
+    small_font = fonts["small"]
+    accent = player.color
+    muted = mix_color(accent, (160, 180, 220), 0.42)
+
+    draw_panel_box(surf, rect, fill=(18, 28, 60, 128), border=(44, 78, 132), glow=(72, 145, 255, 18))
+
+    label = player.name.upper()
+    title = title_font.render(label, True, accent)
+    title_x = rect.right - title.get_width() - 22 if align_right else rect.x + 22
+    surf.blit(title, (title_x, rect.y + 18))
+
+    marker = [(rect.x + 16, rect.y + 28), (rect.x + 22, rect.y + 22), (rect.x + 28, rect.y + 28), (rect.x + 22, rect.y + 34)]
+    if align_right:
+        marker = [(rect.right - 16, rect.y + 28), (rect.right - 22, rect.y + 22), (rect.right - 28, rect.y + 28), (rect.right - 22, rect.y + 34)]
+    pygame.draw.polygon(surf, muted if active else scale_color(muted, 0.65), marker)
+
+    line_x = rect.x + 22
+    bar_x = rect.x + 22
+    line_w = rect.w - 44
+    if align_right:
+        line_x = rect.right - 22
+        bar_x = rect.x + 22
+
+    hull_label = value_font.render(f"HULL {int(100 * max(0, player.hp / player.max_hp))}%", True, (172, 182, 210))
+    fuel_pct = int(100 * max(0, player.moves_left / MOVES_PER_TURN))
+    fuel_label = value_font.render(f"FUEL {fuel_pct}%", True, (132, 150, 190))
+    angle = player.angle if player.facing == 1 else -player.angle
+    stats = small_font.render(f"ANGLE {angle:+d}°  ·  PWR {player.power:02d}", True, (122, 136, 174))
+
+    hx = line_x - hull_label.get_width() if align_right else line_x
+    fx = line_x - fuel_label.get_width() if align_right else line_x
+    sx = line_x - stats.get_width() if align_right else line_x
+    surf.blit(hull_label, (hx, rect.y + 54))
+    draw_meter(surf, pygame.Rect(bar_x, rect.y + 82, line_w, 18), max(0, player.hp / player.max_hp), (84, 203, 145), (177, 72, 105))
+    surf.blit(fuel_label, (fx, rect.y + 114))
+    draw_meter(surf, pygame.Rect(bar_x, rect.y + 142, line_w, 18), max(0, player.moves_left / MOVES_PER_TURN), (72, 160, 222), (90, 120, 190))
+    surf.blit(stats, (sx, rect.y + 172))
+    draw_meter(surf, pygame.Rect(bar_x, rect.y + 194, line_w, 14), max(0, player.power / MAX_POWER), (192, 180, 108), (181, 97, 66))
+
+
+def draw_ammo_strip(surf: pygame.Surface, tank: Tank, fonts):
+    ammo_font = fonts["normal"]
+    small_font = fonts["small"]
+    shown = [atype for atype in AmmoType if tank.ammo.get(atype, 0) > 0]
+    if not shown:
+        return
+
+    slot_w = 120
+    slot_h = 116
+    gap = 10
+    total_w = len(shown) * slot_w + (len(shown) - 1) * gap + 24
+    origin_x = (SCREEN_W - total_w) // 2
+    origin_y = SCREEN_H - HUD_H + 56
+    frame = pygame.Rect(origin_x, origin_y - 16, total_w, slot_h + 28)
+    draw_panel_box(surf, frame, fill=(9, 19, 40, 188), border=(62, 98, 160), glow=(90, 168, 255, 20))
+
+    for idx, atype in enumerate(shown):
+        x = origin_x + 12 + idx * (slot_w + gap)
+        rect = pygame.Rect(x, origin_y, slot_w, slot_h)
+        selected = atype == tank.selected
+        border = (135, 214, 255) if selected else (48, 79, 128)
+        fill = (25, 48, 90, 230) if selected else (11, 19, 39, 215)
+        draw_panel_box(surf, rect, fill=fill, border=border, glow=(124, 212, 255, 48) if selected else (0, 0, 0, 0))
+
+        num = ammo_font.render(str(idx + 1), True, (245, 218, 118) if selected else (210, 210, 210))
+        icon = fonts["med"].render(AMMO_ICON.get(atype, "•"), True, AMMO_COLOR.get(atype, WHITE))
+        label = small_font.render(atype.value.upper()[:12], True, (226, 234, 255) if selected else (170, 185, 214))
+        cnt = tank.ammo.get(atype, 0)
+        cnt_str = "∞" if cnt >= 9999 else str(cnt)
+        count = ammo_font.render(cnt_str, True, (255, 210, 52))
+
+        surf.blit(num, (rect.centerx - num.get_width() // 2, rect.y + 8))
+        surf.blit(icon, (rect.centerx - icon.get_width() // 2, rect.y + 28))
+        surf.blit(label, (rect.centerx - label.get_width() // 2, rect.y + 70))
+        surf.blit(count, (rect.centerx - count.get_width() // 2, rect.y + 88))
+
+
+def draw_control_help(surf: pygame.Surface, phase: TurnPhase, fonts):
+    small_font = fonts["small"]
+    rect = pygame.Rect(SCREEN_W - 456, SCREEN_H - HUD_H + 96, 438, 58)
+    draw_panel_box(surf, rect, fill=(9, 18, 36, 188), border=(58, 92, 150), glow=(68, 120, 210, 20))
+
+    if phase == TurnPhase.MOVE:
+        line1 = "←  →   drive"
+        line2 = "Enter   take aim"
+    elif phase == TurnPhase.AIM:
+        line1 = "↑  ↓   aim turret"
+        line2 = "Tab / Q   ammo   ·   Enter   fire"
+    elif phase == TurnPhase.FIRING:
+        line1 = "Shell in flight"
+        line2 = "Await impact"
+    else:
+        line1 = "Assess damage"
+        line2 = "Turn change incoming"
+
+    surf.blit(small_font.render(line1, True, (205, 220, 255)), (rect.x + 18, rect.y + 13))
+    surf.blit(small_font.render(line2, True, (150, 170, 210)), (rect.x + 18, rect.y + 33))
+
+
 def draw_hud(surf: pygame.Surface, tank: Tank, phase: TurnPhase,
              wind: float, round_num: int, players: List[Tank], fonts):
-    fnt  = fonts["normal"]
-    sml  = fonts["small"]
-    medf = fonts["med"]
+    fnt = fonts["normal"]
+    sml = fonts["small"]
 
-    panel = pygame.Surface((SCREEN_W, HUD_H), pygame.SRCALPHA)
-    panel.fill((0, 0, 0, 170))
-    surf.blit(panel, (0, SCREEN_H - HUD_H))
+    draw_player_card(surf, pygame.Rect(18, 18, 398, 236), players[0], False, players[0] is tank, fonts)
+    if len(players) > 1:
+        draw_player_card(surf, pygame.Rect(SCREEN_W - 416, 18, 398, 236), players[1], True, players[1] is tank, fonts)
 
-    y0 = SCREEN_H - HUD_H + 6
+    wind_rect = pygame.Rect(SCREEN_W // 2 - 156, 14, 312, 50)
+    draw_panel_box(surf, wind_rect, fill=(12, 25, 56, 176), border=(68, 109, 167), glow=(84, 166, 255, 20))
+    arrow = "←" if wind >= 0 else "→"
+    wind_title = fnt.render(f"WIND   {arrow}   {abs(wind):.2f}    ROUND {round_num}", True, (233, 214, 134))
+    surf.blit(wind_title, (wind_rect.centerx - wind_title.get_width() // 2, wind_rect.y + 14))
 
-    # Player colour swatch + name + HP
-    pygame.draw.rect(surf, tank.color, (10, y0 + 4, 18, 18))
-    pygame.draw.rect(surf, WHITE,      (10, y0 + 4, 18, 18), 1)
-    ns = fnt.render(f"{tank.name}   HP: {tank.hp}/{tank.max_hp}", True, WHITE)
-    surf.blit(ns, (32, y0 + 4))
-
-    # HP bar strip
-    bar_w = 200
-    bx, by = 32, y0 + 26
-    pygame.draw.rect(surf, (50, 50, 50), (bx, by, bar_w, 8))
-    ratio = max(0, tank.hp / tank.max_hp)
-    hc    = GREEN if ratio > 0.5 else YELLOW if ratio > 0.25 else RED
-    pygame.draw.rect(surf, hc, (bx, by, int(bar_w * ratio), 8))
-
-    # Phase hint
     phase_text = {
-        TurnPhase.MOVE:   f"MOVE PHASE  (moves left: {tank.moves_left}px)   ← → move   ENTER: aim",
-        TurnPhase.AIM:    "AIM PHASE   ↑ ↓ angle   ← → power   TAB/Q ammo   ENTER: fire",
-        TurnPhase.FIRING: "FIRING …",
-        TurnPhase.RESULT: "",
+        TurnPhase.MOVE:   f"{tank.name.upper()}  -  DRIVE INTO POSITION",
+        TurnPhase.AIM:    f"{tank.name.upper()}  -  TAKE AIM",
+        TurnPhase.FIRING: f"{tank.name.upper()}  -  SHOT AWAY",
+        TurnPhase.RESULT: f"{tank.name.upper()}  -  DAMAGE REPORT",
     }
-    phase_col = {
-        TurnPhase.MOVE:   (100, 255, 100),
-        TurnPhase.AIM:    YELLOW,
-        TurnPhase.FIRING: (255, 100, 50),
-        TurnPhase.RESULT: GRAY,
-    }
-    hs = fnt.render(phase_text.get(phase, ""), True, phase_col.get(phase, WHITE))
-    surf.blit(hs, (10, y0 + 40))
+    banner_rect = pygame.Rect(SCREEN_W // 2 - 244, 100, 488, 38)
+    draw_panel_box(surf, banner_rect, fill=(13, 28, 60, 162), border=(60, 101, 160), glow=(80, 160, 255, 18))
+    banner_text = fnt.render(f"◆  {phase_text.get(phase, '')}", True, (88, 188, 255))
+    surf.blit(banner_text, (banner_rect.centerx - banner_text.get_width() // 2, banner_rect.y + 10))
 
-    # Angle / power / ammo info
-    if phase in (TurnPhase.AIM, TurnPhase.FIRING):
-        cnt = tank.ammo.get(tank.selected, 0)
-        cnt_str = "∞" if cnt >= 9999 else str(cnt)
-        info = f"Angle: {tank.angle:3d}°   Power: {tank.power:3d}   [{tank.selected.value}] ×{cnt_str}"
-        surf.blit(sml.render(info, True, YELLOW), (10, y0 + 62))
-
-    # Power meter bar
-    if phase in (TurnPhase.AIM, TurnPhase.FIRING):
-        pmx, pmy = 10, y0 + 80
-        pm_w = 200
-        pygame.draw.rect(surf, (50, 50, 50), (pmx, pmy, pm_w, 8))
-        pc = int(pm_w * tank.power / MAX_POWER)
-        pc_col = GREEN if tank.power < 40 else YELLOW if tank.power < 70 else RED
-        pygame.draw.rect(surf, pc_col, (pmx, pmy, pc, 8))
-        surf.blit(sml.render("PWR", True, GRAY), (pmx + pm_w + 4, pmy - 2))
-
-    # Shield indicator
     if tank.shield_active:
-        ss = sml.render(f"SHIELD: {tank.shield_hp}HP", True, (100, 200, 255))
-        surf.blit(ss, (10, y0 + 92))
+        shield_text = sml.render(f"SHIELD ONLINE  {tank.shield_hp} HP", True, (111, 202, 255))
+        surf.blit(shield_text, (banner_rect.centerx - shield_text.get_width() // 2, banner_rect.bottom + 8))
 
-    # Wind
-    wind_str = f"{'→' if wind >= 0 else '←'} {abs(wind):.1f}"
-    ws = fnt.render(f"Wind {wind_str}", True, (160, 200, 255))
-    surf.blit(ws, (SCREEN_W - 170, y0 + 6))
-
-    # Round
-    rs = sml.render(f"Round {round_num}", True, GRAY)
-    surf.blit(rs, (SCREEN_W - 170, y0 + 30))
-
-    # Scores top-right
-    for i, p in enumerate(players):
-        sc = sml.render(f"{p.name}: {p.wins}W", True, p.color)
-        surf.blit(sc, (SCREEN_W - 170, y0 + 46 + i * 16))
-
-    # Ammo list (right side)
-    ax = SCREEN_W - 260
-    ay = y0 + 4
-    for j, atype in enumerate(AmmoType):
-        cnt = tank.ammo.get(atype, 0)
-        if cnt == 0:
-            continue
-        sel = atype == tank.selected
-        ac  = AMMO_COLOR.get(atype, WHITE)
-        prefix = "▶ " if sel else "  "
-        cnt_label = "∞" if cnt >= 9999 else str(cnt)
-        line = f"{prefix}{atype.value[:12]:12} ×{cnt_label}"
-        ls   = sml.render(line, True, ac if sel else tuple(v // 2 + 60 for v in ac))
-        if ay + j * 14 < SCREEN_H - 4:
-            surf.blit(ls, (ax, ay + j * 14))
+    draw_ammo_strip(surf, tank, fonts)
+    draw_control_help(surf, phase, fonts)
 
 
 def draw_trajectory(surf: pygame.Surface, tank: Tank, wind: float, terrain: Terrain):
@@ -624,6 +829,7 @@ def draw_trajectory(surf: pygame.Surface, tank: Tank, wind: float, terrain: Terr
 # ── Main Game Class ───────────────────────────────────────────────────────────
 class TankBattle:
     def __init__(self):
+        self.fullscreen = False
         self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
         pygame.display.set_caption("Tank Battle")
         self.clock = pygame.time.Clock()
@@ -845,11 +1051,22 @@ class TankBattle:
             ac.phase = "fired"
 
     # ── Events ────────────────────────────────────────────────────────────────
+    def _toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.screen = pygame.display.set_mode(
+                (SCREEN_W, SCREEN_H), pygame.FULLSCREEN | pygame.SCALED)
+        else:
+            self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+
     def handle_events(self):
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 pygame.quit(); sys.exit()
             if ev.type == pygame.KEYDOWN:
+                if ev.key == pygame.K_F11:
+                    self._toggle_fullscreen()
+                    return
                 self._keydown(ev.key)
 
     def _keydown(self, key):
@@ -1018,6 +1235,15 @@ class TankBattle:
                 else:
                     self._next_player()
 
+        # Settle tanks to terrain (handles tanks over freshly blasted ground)
+        for t in self.players:
+            if not t.dead:
+                ground_y = float(terrain.get_y(int(t.x)))
+                if t.y < ground_y:
+                    t.y = min(ground_y, t.y + 4.5)   # gravity fall
+                elif t.y > ground_y + 1:
+                    t.y = ground_y                    # snap flush
+
         # Effects
         self.explosions = [e for e in self.explosions if e.alive]
         for e in self.explosions:
@@ -1031,16 +1257,63 @@ class TankBattle:
         play_h = SCREEN_H - HUD_H
         for y in range(play_h):
             t = y / play_h
-            r = int(SKY_TOP[0] + (SKY_BOT[0] - SKY_TOP[0]) * t)
-            g = int(SKY_TOP[1] + (SKY_BOT[1] - SKY_TOP[1]) * t)
-            b = int(SKY_TOP[2] + (SKY_BOT[2] - SKY_TOP[2]) * t)
-            pygame.draw.line(surf, (r, g, b), (0, y), (SCREEN_W, y))
-        # Stars
+            horizon_tint = 0.18 + 0.22 * (1 - abs(t - 0.58))
+            base = mix_color(SKY_TOP, SKY_BOT, t)
+            tone = mix_color(base, (88, 102, 156), max(0.0, min(0.24, horizon_tint)))
+            pygame.draw.line(surf, tone, (0, y), (SCREEN_W, y))
+
+        planet_center = (SCREEN_W - 260, 185)
+        for radius, alpha in ((92, 34), (64, 70), (44, 176)):
+            glow = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
+            pygame.draw.circle(glow, (186, 124, 102, alpha), (radius, radius), radius)
+            surf.blit(glow, (planet_center[0] - radius, planet_center[1] - radius))
+        core = pygame.Surface((92, 92), pygame.SRCALPHA)
+        pygame.draw.circle(core, (241, 176, 88, 255), (46, 46), 46)
+        surf.blit(core, (planet_center[0] - 46, planet_center[1] - 46))
+
+        haze = pygame.Surface((SCREEN_W, play_h), pygame.SRCALPHA)
+        for y in range(play_h):
+            alpha = int(max(0, 76 - abs(y - play_h * 0.68) * 0.26))
+            if alpha > 0:
+                pygame.draw.line(haze, (84, 100, 156, alpha), (0, y), (SCREEN_W, y))
+        surf.blit(haze, (0, 0))
+
+        ridge_specs = [
+            (play_h * 0.60, (42, 60, 96), 0.009, 46),
+            (play_h * 0.69, (48, 63, 98), 0.013, 34),
+            (play_h * 0.77, (50, 70, 92), 0.018, 20),
+        ]
+        for base_y, color, freq, amp in ridge_specs:
+            ridge = [(0, play_h)]
+            for x in range(0, SCREEN_W + 8, 8):
+                height = base_y + math.sin(x * freq) * amp + math.sin(x * freq * 0.41 + 1.8) * (amp * 0.58)
+                ridge.append((x, int(height)))
+            ridge.append((SCREEN_W, play_h))
+            pygame.draw.polygon(surf, color, ridge)
+
+        cloud_defs = [
+            (180, 122, 1.05),
+            (510, 92, 0.92),
+            (880, 146, 1.12),
+            (1160, 104, 0.88),
+        ]
+        for cx, cy, scale in cloud_defs:
+            cloud = pygame.Surface((190, 90), pygame.SRCALPHA)
+            puff_color = (255, 255, 255, 48)
+            highlight = (255, 255, 255, 86)
+            centers = [(34, 42, 24), (64, 28, 28), (98, 35, 30), (126, 44, 22)]
+            for px, py, radius in centers:
+                pygame.draw.circle(cloud, puff_color, (int(px * scale), int(py * scale)), int(radius * scale))
+            for px, py, radius in ((50, 26, 18), (92, 29, 18)):
+                pygame.draw.circle(cloud, highlight, (int(px * scale), int(py * scale)), int(radius * scale))
+            surf.blit(cloud, (cx - int(95 * scale), cy - int(40 * scale)))
+
         rng = random.Random(42)
-        for _ in range(80):
+        for _ in range(64):
             sx = rng.randint(0, SCREEN_W)
             sy = rng.randint(0, play_h // 2)
-            pygame.draw.circle(surf, WHITE, (sx, sy), 1)
+            twinkle = 120 + (sx * 17 + sy * 9) % 90
+            pygame.draw.circle(surf, (twinkle, twinkle, twinkle), (sx, sy), 1)
 
     def _draw_game(self):
         terrain = self._require_terrain()
@@ -1064,6 +1337,12 @@ class TankBattle:
         for e in self.explosions:
             e.draw(canvas)
         self.particles.draw(canvas)
+
+        vignette = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        pygame.draw.rect(vignette, (4, 7, 18, 64), (0, 0, SCREEN_W, 28))
+        pygame.draw.rect(vignette, (4, 7, 18, 34), (0, 0, 26, SCREEN_H))
+        pygame.draw.rect(vignette, (4, 7, 18, 34), (SCREEN_W - 26, 0, 26, SCREEN_H))
+        canvas.blit(vignette, (0, 0))
 
         # Floating damage numbers
         now = pygame.time.get_ticks()
