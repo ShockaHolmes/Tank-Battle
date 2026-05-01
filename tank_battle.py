@@ -662,6 +662,14 @@ class TankBattle:
         self.game_winner:  Optional[Tank]       = None
         self.ai_ctrl:    Optional[AIController] = None
 
+    def _require_terrain(self) -> Terrain:
+        assert self.terrain is not None
+        return self.terrain
+
+    def _require_ai_ctrl(self) -> "AIController":
+        assert self.ai_ctrl is not None
+        return self.ai_ctrl
+
     # ── Accessors ─────────────────────────────────────────────────────────────
     @property
     def cur(self) -> Tank:
@@ -681,10 +689,11 @@ class TankBattle:
         ]
 
     def _place_players(self):
+        terrain = self._require_terrain()
         n = len(self.players)
         for i, t in enumerate(self.players):
             cx = SCREEN_W * (i + 1) // (n + 1)
-            x, y = self.terrain.flat_x(cx)
+            x, y = terrain.flat_x(cx)
             t.x, t.y     = float(x), float(y)
             t.hp         = t.max_hp
             t.ammo       = dict(AMMO_START)
@@ -739,11 +748,12 @@ class TankBattle:
         self.phase = TurnPhase.FIRING
 
     def _impact(self, proj: Projectile, ix: int, iy: int):
+        terrain = self._require_terrain()
         atype  = proj.atype
         radius = AMMO_RADIUS[atype]
         damage = AMMO_DAMAGE[atype]
 
-        self.terrain.create_crater(ix, iy, max(1, radius))
+        terrain.create_crater(ix, iy, max(1, radius))
         self.explosions.append(Explosion(ix, iy, radius * 2, AMMO_COLOR[atype]))
         self.particles.explode(ix, iy, 55 + radius, AMMO_COLOR[atype])
         self.particles.smoke(ix, iy - 4, 14)
@@ -778,7 +788,7 @@ class TankBattle:
         # Settle tanks to terrain surface
         for t in self.players:
             if not t.dead:
-                t.y = float(self.terrain.get_y(int(t.x)))
+                t.y = float(terrain.get_y(int(t.x)))
 
     def _next_player(self):
         alive = [i for i, p in enumerate(self.players) if not p.dead]
@@ -804,7 +814,8 @@ class TankBattle:
             self._next_player()
             return
         tgt = tgts[0]
-        ac  = self.ai_ctrl
+        ac = self._require_ai_ctrl()
+        terrain = self._require_terrain()
         ac.timer -= 1
         if ac.timer > 0:
             return
@@ -818,7 +829,7 @@ class TankBattle:
                     step     = min(MOVES_PER_TURN, 40)
                     ai.x    += step * (1 if dx > 0 else -1)
                     ai.x     = max(ai.W // 2, min(SCREEN_W - ai.W // 2, ai.x))
-                    ai.y     = float(self.terrain.get_y(int(ai.x)))
+                    ai.y     = float(terrain.get_y(int(ai.x)))
                     ai.facing = 1 if dx > 0 else -1
             self.phase = TurnPhase.AIM
             ac.phase = "aim"
@@ -928,6 +939,7 @@ class TankBattle:
     def update_held_keys(self):
         if self.state != GameState.PLAYING:
             return
+        terrain = self._require_terrain()
         t = self.cur
         if t.is_ai:
             return
@@ -937,14 +949,14 @@ class TankBattle:
                 new_x = t.x - MOVE_SPEED
                 if new_x > t.W // 2:
                     t.x          = new_x
-                    t.y          = float(self.terrain.get_y(int(t.x)))
+                    t.y          = float(terrain.get_y(int(t.x)))
                     t.moves_left -= MOVE_SPEED
                     t.facing     = -1
             if keys[pygame.K_RIGHT] and t.moves_left >= MOVE_SPEED:
                 new_x = t.x + MOVE_SPEED
                 if new_x < SCREEN_W - t.W // 2:
                     t.x          = new_x
-                    t.y          = float(self.terrain.get_y(int(t.x)))
+                    t.y          = float(terrain.get_y(int(t.x)))
                     t.moves_left -= MOVE_SPEED
                     t.facing     = 1
         elif self.phase == TurnPhase.AIM:
@@ -961,6 +973,7 @@ class TankBattle:
     def update(self):
         if self.state != GameState.PLAYING:
             return
+        terrain = self._require_terrain()
 
         # AI
         t = self.cur
@@ -972,7 +985,7 @@ class TankBattle:
         for p in self.projs:
             if not p.alive:
                 continue
-            hit = p.update(self.terrain)
+            hit = p.update(terrain)
             if hit:
                 self._impact(p, hit[0], hit[1])
             elif p.alive:
@@ -1030,16 +1043,17 @@ class TankBattle:
             pygame.draw.circle(surf, WHITE, (sx, sy), 1)
 
     def _draw_game(self):
+        terrain = self._require_terrain()
         sx = random.randint(-self.shake, self.shake) if self.shake else 0
         sy = random.randint(-self.shake // 2, self.shake // 2) if self.shake else 0
 
         canvas = pygame.Surface((SCREEN_W, SCREEN_H))
         self._draw_sky(canvas)
-        self.terrain.draw(canvas)
+        terrain.draw(canvas)
 
         ct = self.cur
         if self.phase == TurnPhase.AIM and not ct.is_ai:
-            draw_trajectory(canvas, ct, self.wind, self.terrain)
+            draw_trajectory(canvas, ct, self.wind, terrain)
 
         for i, t in enumerate(self.players):
             if not t.dead:
