@@ -33,6 +33,12 @@ MOVE_SPEED   = 3             # pixels / frame while key held
 WINS_TO_WIN  = 3             # rounds to win the match
 HUD_H        = 110           # HUD panel height at bottom
 
+# AI tuning
+AI_ENGAGE_DIST = 420   # pixels; Hard AI repositions if further than this from the target
+AI_WIND_FACTOR = 1.5   # angle correction degrees per unit of wind (Hard difficulty only)
+# Aiming noise spread (degrees/power) per difficulty – higher = less accurate
+AI_NOISE = {"EASY": 22, "MEDIUM": 8, "HARD": 2}
+
 # ── Colour palette ────────────────────────────────────────────────────────────
 BLACK      = (  0,   0,   0)
 WHITE      = (255, 255, 255)
@@ -449,7 +455,7 @@ class AIController:
         self.timer = 80
 
     def _noise(self):
-        spread = {AIDiff.EASY: 22, AIDiff.MEDIUM: 8, AIDiff.HARD: 2}[self.diff]
+        spread = AI_NOISE[self.diff.name]
         return random.uniform(-spread, spread)
 
     def compute_shot(self, me: Tank, target: Tank, wind: float) -> Tuple[float, float]:
@@ -476,8 +482,7 @@ class AIController:
 
         # Wind correction for HARD
         if self.diff == AIDiff.HARD and abs(wind) > 0.2:
-            dx_w = target.x - me.x
-            wind_correction = -wind * 1.5
+            wind_correction = -wind * AI_WIND_FACTOR
             best_a = max(10, min(85, best_a + wind_correction))
 
         return max(10.0, min(85.0, best_a + self._noise())), \
@@ -805,11 +810,11 @@ class TankBattle:
             return
 
         if ac.phase == "wait_move":
-            # Optionally move (Hard AI)
+            # Optionally move (Hard AI repositions if too far from target)
             if ac.diff == AIDiff.HARD:
                 dx   = tgt.x - ai.x
                 dist = abs(dx)
-                if dist > 420:
+                if dist > AI_ENGAGE_DIST:
                     step     = min(MOVES_PER_TURN, 40)
                     ai.x    += step * (1 if dx > 0 else -1)
                     ai.x     = max(ai.W // 2, min(SCREEN_W - ai.W // 2, ai.x))
@@ -858,8 +863,8 @@ class TankBattle:
                     self._new_game()
                 elif sel == "Player vs AI":
                     self.vs_ai = True
-                    self.state = GameState.DIFF_SELECT
-                    self.menu_sel = 1
+                    self.state    = GameState.DIFF_SELECT
+                    self.diff_sel = 1  # default to MEDIUM
                 elif sel == "How to Play":
                     self.show_instructions = True
                 elif sel == "Quit":
