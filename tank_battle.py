@@ -164,6 +164,8 @@ class Terrain:
                 raw[x] = (raw[x - 1] + raw[x] + raw[x + 1]) / 3
         lo, hi = self.height * 0.15, self.height * 0.85
         self.heights = [int(max(lo, min(hi, h))) for h in raw]
+        # Keep a copy of original heights so we can tell which columns are blasted
+        self.orig_heights: List[int] = list(self.heights)
 
     def get_y(self, x: int) -> int:
         """Return surface Y at pixel column x."""
@@ -173,7 +175,8 @@ class Terrain:
         for x in range(max(0, cx - radius), min(self.width, cx + radius + 1)):
             d = abs(x - cx)
             if d <= radius:
-                depth = int(math.sqrt(max(0, radius ** 2 - d ** 2)) * 0.75)
+                # 1.5× multiplier gives clearly visible craters
+                depth = int(math.sqrt(max(0, radius ** 2 - d ** 2)) * 1.5)
                 self.heights[x] = min(self.height - 8, self.heights[x] + depth)
 
     def draw(self, surface: pygame.Surface):
@@ -182,8 +185,20 @@ class Terrain:
             pts.append((x, h))
         pts.append((self.width, self.height))
         pygame.draw.polygon(surface, DIRT_COL, pts)
+        # Draw grass only on columns that haven't been significantly blasted
+        BLAST_THRESHOLD = 6   # px deeper than original = considered blasted
         for x in range(1, self.width):
-            pygame.draw.line(surface, GRASS_COL, (x - 1, self.heights[x - 1]), (x, self.heights[x]), 3)
+            # A column is blasted if either endpoint was deformed
+            left_blasted  = (self.heights[x - 1] - self.orig_heights[x - 1]) > BLAST_THRESHOLD
+            right_blasted = (self.heights[x]     - self.orig_heights[x])     > BLAST_THRESHOLD
+            if left_blasted or right_blasted:
+                # Draw exposed dark dirt edge instead of grass
+                c = (60, 35, 10)
+                pygame.draw.line(surface, c,
+                                 (x - 1, self.heights[x - 1]), (x, self.heights[x]), 3)
+            else:
+                pygame.draw.line(surface, GRASS_COL,
+                                 (x - 1, self.heights[x - 1]), (x, self.heights[x]), 3)
 
     def flat_x(self, center_x: int, band: int = 50) -> Tuple[int, int]:
         cx = max(band // 2, min(self.width - band // 2, center_x))
@@ -237,6 +252,20 @@ class Particles:
                 x + random.randint(-6, 6), y,
                 random.uniform(-0.4, 0.4), random.uniform(-2.5, -0.6),
                 lf, lf, (160, 160, 160), random.randint(3, 9), grav=-0.03
+            ))
+
+    def dirt_spray(self, x: int, y: int, count: int = 30):
+        """Fling dirt-coloured chunks outward from a terrain impact."""
+        DIRT_COLORS = [(90, 55, 25), (110, 70, 30), (70, 40, 15), (130, 90, 45)]
+        for _ in range(count):
+            angle = random.uniform(math.pi, math.tau)   # upward hemisphere
+            sp    = random.uniform(2.5, 10)
+            lf    = random.randint(25, 55)
+            col   = random.choice(DIRT_COLORS)
+            self.pool.append(Particle(
+                x + random.randint(-8, 8), y,
+                math.cos(angle) * sp, math.sin(angle) * sp,
+                lf, lf, col, random.randint(3, 8), grav=0.30
             ))
 
     def update(self):
@@ -599,26 +628,76 @@ def draw_hud(surf: pygame.Surface, tank: Tank, phase: TurnPhase,
 
 
 def draw_trajectory(surf: pygame.Surface, tank: Tank, wind: float, terrain: Terrain):
-    """Draw dotted preview trajectory."""
-    bx, by = tank.barrel_tip()
-    rad    = math.radians(tank.angle if tank.facing == 1 else 180 - tank.angle)
-    sp     = tank.power * 0.3
-    vx     = math.cos(rad) * sp
-    vy     = -math.sin(rad) * sp
-    px, py = bx, by
-    for i in range(220):
+    """Draw an enhanced preview trajectory with gradient dots and an impact marker."""
+    bx, by  = tank.barrel_tip()
+    rad     = math.radians(tank.angle if tank.facing == 1 else 180 - tank.angle)
+    sp      = tank.power * 0.3
+    vx      = math.cos(rad) * sp
+    vy      = -math.sin(rad) * sp
+    px, py  = bx, by
+    MAX_STEPS = 320
+    ammo_col  = AMMO_COLOR[tank.selected]   # tint trajectory to current ammo
+
+    # Collect all visible points first so we know the total length
+    points: List[Tuple[float, float]] = []
+    impact: Optional[Tuple[int, int]] = None
+    for _ in range(MAX_STEPS):
         vy += GRAVITY
         vx += wind * 0.022
         px += vx
         py += vy
         if px < 0 or px >= terrain.width:
             break
-        if py >= terrain.get_y(int(px)):
+        if py < -400:
             break
-        if i % 5 == 0:
-            fade = max(0, 1 - i / 220)
-            c    = int(200 * fade)
-            pygame.draw.circle(surf, (c, c, 40), (int(px), int(py)), 2)
+        ty = terrain.get_y(int(px))
+        if py >= ty:
+            impact = (int(px), ty)
+            break
+        points.append((px, py))
+
+    total = max(1, len(points))
+
+    # Draw dots with size + colour fade: bright ammo colour near barrel → dim white near end
+    for i, (dpx, dpy) in enumerate(points):
+        if i % 4 != 0:          # every 4th step = spaced dashes
+            continue
+        t     = i / total       # 0 = near barrel, 1 = near impact
+        fade  = 1.0 - t * 0.80  # 100 % → 20 %
+
+        # Interpolate colour: ammo_col → white, then dim by fade
+        r = int((ammo_col[0] + (255 - ammo_col[0]) * t * 0.4) * fade)
+        g = int((ammo_col[1] + (255 - ammo_col[1]) * t * 0.4) * fade)
+        b = int((ammo_col[2] + (255 - ammo_col[2]) * t * 0.4) * fade)
+        r, g, b = max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))
+
+        # Dot size shrinks from 5 → 2 along the arc
+        sz = max(2, int(5 * (1.0 - t * 0.55)))
+        pygame.draw.circle(surf, (r, g, b), (int(dpx), int(dpy)), sz)
+
+        # Bright white core on the first half to give a "glowing" look
+        if t < 0.5:
+            core_sz = max(1, sz - 2)
+            core_a  = int(180 * fade)
+            pygame.draw.circle(surf, (core_a, core_a, core_a),
+                               (int(dpx), int(dpy)), core_sz)
+
+    # Impact marker — crosshair + pulsing ring
+    if impact:
+        ix, iy = impact
+        pulse  = int(math.sin(pygame.time.get_ticks() * 0.008) * 4)  # ±4 px
+        ring_r = 10 + pulse
+        # Outer ring
+        pygame.draw.circle(surf, ammo_col, (ix, iy), ring_r, 2)
+        # Inner filled dot
+        pygame.draw.circle(surf, WHITE, (ix, iy), 4)
+        pygame.draw.circle(surf, ammo_col, (ix, iy), 3)
+        # Crosshair lines
+        cross = 8
+        pygame.draw.line(surf, ammo_col, (ix - cross, iy), (ix - 5, iy), 2)
+        pygame.draw.line(surf, ammo_col, (ix + 5, iy), (ix + cross, iy), 2)
+        pygame.draw.line(surf, ammo_col, (ix, iy - cross), (ix, iy - 5), 2)
+        pygame.draw.line(surf, ammo_col, (ix, iy + 5), (ix, iy + cross), 2)
 
 
 # ── Main Game Class ───────────────────────────────────────────────────────────
@@ -757,6 +836,7 @@ class TankBattle:
         self.explosions.append(Explosion(ix, iy, radius * 2, AMMO_COLOR[atype]))
         self.particles.explode(ix, iy, 55 + radius, AMMO_COLOR[atype])
         self.particles.smoke(ix, iy - 4, 14)
+        self.particles.dirt_spray(ix, iy, 20 + radius // 2)
         self.shake = min(35, radius + 5)
 
         # Cluster spawns sub-shells
