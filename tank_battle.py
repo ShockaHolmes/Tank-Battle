@@ -175,6 +175,7 @@ class Terrain:
         self.width  = width
         self.height = height
         self.heights: List[int] = []
+        self.props: List[Tuple[int, str, int, Tuple[int, int, int]]] = []
         self.generate()
 
     def generate(self):
@@ -195,6 +196,24 @@ class Terrain:
                 raw[x] = (raw[x - 1] + raw[x] + raw[x + 1]) / 3
         lo, hi = self.height * 0.15, self.height * 0.85
         self.heights = [int(max(lo, min(hi, h))) for h in raw]
+        self._build_props()
+
+    def _build_props(self):
+        """Place lightweight decorative props along walkable slopes."""
+        self.props.clear()
+        for x in range(24, self.width - 24, 10):
+            slope = abs(self.heights[x + 1] - self.heights[x - 1])
+            if slope > 9:
+                continue
+            roll = random.random()
+            if roll < 0.11:
+                tone = random.randint(88, 125)
+                self.props.append((x, "rock", random.randint(2, 4), (tone, tone - 8, tone - 16)))
+            elif roll < 0.19:
+                g = random.randint(96, 138)
+                self.props.append((x, "tuft", random.randint(5, 10), (52, g, 42)))
+            elif roll < 0.22:
+                self.props.append((x, "stalk", random.randint(8, 14), (90, 118, 72)))
 
     def get_y(self, x: int) -> int:
         """Return surface Y at pixel column x."""
@@ -270,6 +289,24 @@ class Terrain:
                 soil_col = mix_color(DIRT_COL, (160, 130, 90), 0.38)
                 pygame.draw.line(surface, soil_col, (x - 1, prev_h), (x, cur_h), 3)
 
+        # Small environment props: stones and grass clumps.
+        for x, ptype, size, col in self.props:
+            y = self.heights[x]
+            if ptype == "rock":
+                pygame.draw.ellipse(surface, scale_color(col, 0.72), (x - size - 1, y - size + 2, size * 2 + 2, size + 2))
+                pygame.draw.ellipse(surface, col, (x - size, y - size, size * 2, size + 2))
+                pygame.draw.circle(surface, mix_color(col, WHITE, 0.38), (x - 1, y - size + 1), 1)
+            elif ptype == "tuft":
+                for blade in range(-2, 3):
+                    tip_x = x + blade * 2
+                    tip_y = y - size + abs(blade)
+                    pygame.draw.line(surface, scale_color(col, 0.62), (x + blade, y + 1), (tip_x, tip_y), 2)
+                    pygame.draw.line(surface, col, (x + blade, y), (tip_x, tip_y), 1)
+            else:  # stalk
+                pygame.draw.line(surface, scale_color(col, 0.6), (x, y + 1), (x, y - size), 2)
+                pygame.draw.line(surface, col, (x, y), (x, y - size), 1)
+                pygame.draw.circle(surface, mix_color(col, (214, 188, 118), 0.42), (x, y - size), 2)
+
     def flat_x(self, center_x: int, band: int = 50) -> Tuple[int, int]:
         cx = max(band // 2, min(self.width - band // 2, center_x))
         avg = sum(self.heights[cx - band // 2: cx + band // 2]) // band
@@ -324,6 +361,19 @@ class Particles:
                 lf, lf, (160, 160, 160), random.randint(3, 9), grav=-0.03
             ))
 
+    def muzzle_smoke(self, x: float, y: float, dir_x: float, dir_y: float, count: int = 10):
+        for _ in range(count):
+            lf = random.randint(18, 48)
+            spread = random.uniform(-0.55, 0.55)
+            vel_x = dir_x * random.uniform(0.8, 1.8) + spread
+            vel_y = dir_y * random.uniform(0.8, 1.8) + random.uniform(-0.6, 0.2)
+            shade = random.randint(140, 196)
+            self.pool.append(Particle(
+                x + random.uniform(-2.0, 2.0), y + random.uniform(-2.0, 2.0),
+                vel_x, vel_y,
+                lf, lf, (shade, shade, shade), random.randint(2, 5), grav=-0.02
+            ))
+
     def update(self):
         self.pool = [p for p in self.pool if p.life > 0]
         for p in self.pool:
@@ -353,6 +403,8 @@ class Tank:
         self.moves_left = MOVES_PER_TURN
         self.shield_hp  = 0
         self.wins = 0
+        self.recoil = 0.0
+        self.flash_timer = 0
 
     # ── geometry ──────────────────────────────────────────────────────────────
     @property
@@ -361,12 +413,15 @@ class Tank:
 
     def barrel_tip(self) -> Tuple[float, float]:
         rad = math.radians(self.angle if self.facing == 1 else 180 - self.angle)
-        bx = self.x + math.cos(rad) * 30
-        by = self.y - self.H // 2 - math.sin(rad) * 30
+        base_x, base_y = self.barrel_base()
+        barrel_len = 33
+        bx = base_x + math.cos(rad) * barrel_len
+        by = base_y - math.sin(rad) * barrel_len
         return bx, by
 
     def barrel_base(self) -> Tuple[float, float]:
-        return self.x, self.y - self.H // 2
+        # Anchor barrel at the front-center of the turret dome.
+        return self.x, self.y - self.H + 1
 
     # ── status ────────────────────────────────────────────────────────────────
     @property
@@ -399,6 +454,17 @@ class Tank:
         except ValueError:
             idx = 0
         self.selected = lst[(idx + (1 if forward else -1)) % len(lst)]
+
+    def fire_fx(self):
+        self.recoil = 8.0
+        self.flash_timer = 6
+
+    def update_fx(self):
+        self.recoil *= 0.72
+        if self.recoil < 0.12:
+            self.recoil = 0.0
+        if self.flash_timer > 0:
+            self.flash_timer -= 1
 
     # ── draw ──────────────────────────────────────────────────────────────────
     def draw(self, surf: pygame.Surface, active: bool, fonts):
@@ -451,6 +517,14 @@ class Tank:
         pygame.draw.polygon(surf, hull_light, upper_hull)
         pygame.draw.polygon(surf, BLACK, hull_pts, 2)
 
+        # Camo strips to make each hull feel less flat.
+        stripe_a = mix_color(hull_col, (30, 44, 56), 0.32)
+        stripe_b = mix_color(hull_col, (216, 220, 204), 0.26)
+        pygame.draw.line(surf, stripe_a, (r.left + 8, r.bottom - 8), (r.right - 10, r.top + 6), 3)
+        pygame.draw.line(surf, stripe_b, (r.left + 11, r.bottom - 5), (r.right - 7, r.top + 9), 2)
+        band = pygame.Rect(r.centerx - 8, r.top + 12, 16, 4)
+        pygame.draw.rect(surf, mix_color(hull_col, (248, 232, 110), 0.25), band, border_radius=2)
+
         visor = pygame.Rect(r.centerx - 8, r.top + 6, 16, 5)
         pygame.draw.rect(surf, (210, 235, 255), visor, border_radius=2)
         pygame.draw.rect(surf, BLACK, visor, 1, border_radius=2)
@@ -462,21 +536,38 @@ class Tank:
         pygame.draw.circle(surf, hull_light, (tc[0] - 3, tc[1] - 3), 9)
         pygame.draw.circle(surf, BLACK, tc, 14, 2)
         pygame.draw.circle(surf, (235, 240, 245), (tc[0] - 4, tc[1] - 5), 3)
+        pygame.draw.line(surf, (52, 56, 62), (tc[0] + 9, tc[1] - 3), (tc[0] + 12, tc[1] - 15), 2)
+        pygame.draw.circle(surf, (220, 226, 234), (tc[0] + 12, tc[1] - 16), 2)
 
         # Barrel
         tip  = self.barrel_tip()
         base = self.barrel_base()
+        rad = math.radians(self.angle if self.facing == 1 else 180 - self.angle)
+        recoil_off = (-math.cos(rad) * self.recoil, math.sin(rad) * self.recoil)
+        base = (base[0] + recoil_off[0], base[1] + recoil_off[1])
+        tip = (tip[0] + recoil_off[0], tip[1] + recoil_off[1])
         base_pt = (int(base[0]), int(base[1]))
         tip_pt = (int(tip[0]), int(tip[1]))
         pygame.draw.line(surf, metal_dark, base_pt, tip_pt, 8)
         pygame.draw.line(surf, metal_mid, base_pt, tip_pt, 5)
         muzzle_back = (
-            int(tip[0] - math.cos(math.radians(self.angle if self.facing == 1 else 180 - self.angle)) * 5),
-            int(tip[1] + math.sin(math.radians(self.angle if self.facing == 1 else 180 - self.angle)) * 5),
+            int(tip[0] - math.cos(rad) * 5),
+            int(tip[1] + math.sin(rad) * 5),
         )
         pygame.draw.line(surf, metal_light, base_pt, muzzle_back, 2)
         pygame.draw.circle(surf, (26, 28, 31), tip_pt, 4)
         pygame.draw.circle(surf, metal_light, muzzle_back, 3, 1)
+
+        if self.flash_timer > 0:
+            flash_t = self.flash_timer / 6
+            flare_len = 14 + int(16 * flash_t)
+            cone_w = 7 + int(6 * flash_t)
+            lead = (int(tip[0] + math.cos(rad) * flare_len), int(tip[1] - math.sin(rad) * flare_len))
+            left = (int(tip[0] + math.cos(rad + 0.65) * cone_w), int(tip[1] - math.sin(rad + 0.65) * cone_w))
+            right = (int(tip[0] + math.cos(rad - 0.65) * cone_w), int(tip[1] - math.sin(rad - 0.65) * cone_w))
+            pygame.draw.polygon(surf, (255, 205, 98), [tip_pt, left, lead, right])
+            pygame.draw.polygon(surf, (255, 248, 206), [tip_pt, left, lead])
+            pygame.draw.circle(surf, (255, 170, 58), tip_pt, 5 + int(2 * flash_t))
 
         for rivet_x in range(r.left + 8, r.right - 5, 10):
             pygame.draw.circle(surf, metal_light, (rivet_x, r.bottom - 5), 2)
@@ -514,6 +605,7 @@ class Projectile:
         self.alive          = True
         self.bounces_left   = 3 if atype == AmmoType.BOUNCER else 0
         self.trail: List[Tuple] = []
+        self.spin           = random.uniform(0, math.tau)
 
     def update(self, terrain: Terrain) -> Optional[Tuple[int, int]]:
         self.trail.append((self.x, self.y))
@@ -523,6 +615,7 @@ class Projectile:
         self.vx += self.wind * 0.022
         self.x  += self.vx
         self.y  += self.vy
+        self.spin += 0.24 + min(0.32, abs(self.vx) * 0.01)
 
         if self.x < 0 or self.x >= terrain.width:
             self.alive = False
@@ -550,8 +643,38 @@ class Projectile:
             c  = tuple(int(v * a * 0.65) for v in col)
             sz = max(1, int(3 * a))
             pygame.draw.circle(surf, c, (int(tx), int(ty)), sz)
-        pygame.draw.circle(surf, col,   (int(self.x), int(self.y)), 5)
-        pygame.draw.circle(surf, WHITE, (int(self.x), int(self.y)), 2)
+
+        cx, cy = int(self.x), int(self.y)
+        glow = pygame.Surface((28, 28), pygame.SRCALPHA)
+        pygame.draw.circle(glow, (col[0], col[1], col[2], 90), (14, 14), 10)
+        surf.blit(glow, (cx - 14, cy - 14))
+
+        if self.atype == AmmoType.HEAVY:
+            pygame.draw.circle(surf, mix_color(col, (90, 64, 42), 0.4), (cx, cy), 7)
+            pygame.draw.circle(surf, mix_color(col, WHITE, 0.25), (cx - 1, cy - 1), 4)
+            pygame.draw.circle(surf, (44, 32, 28), (cx + 2, cy + 2), 2)
+        elif self.atype == AmmoType.CLUSTER:
+            pygame.draw.circle(surf, col, (cx, cy), 5)
+            for k in range(4):
+                ang = self.spin + k * (math.tau / 4)
+                ox = int(math.cos(ang) * 7)
+                oy = int(math.sin(ang) * 7)
+                pygame.draw.circle(surf, mix_color(col, WHITE, 0.2), (cx + ox, cy + oy), 2)
+        elif self.atype == AmmoType.BOUNCER:
+            pygame.draw.circle(surf, mix_color(col, (220, 255, 255), 0.25), (cx, cy), 6)
+            pygame.draw.circle(surf, (232, 246, 255), (cx - 2, cy - 2), 2)
+        elif self.atype == AmmoType.NAPALM:
+            pygame.draw.circle(surf, mix_color(col, (255, 220, 120), 0.24), (cx, cy), 6)
+            pygame.draw.circle(surf, (255, 232, 142), (cx - 1, cy - 1), 3)
+            pygame.draw.circle(surf, (180, 34, 12), (cx + 2, cy + 2), 2)
+        elif self.atype == AmmoType.NUKE:
+            pygame.draw.circle(surf, mix_color(col, (255, 190, 255), 0.3), (cx, cy), 8)
+            pygame.draw.circle(surf, (255, 245, 255), (cx, cy), 3)
+            pygame.draw.line(surf, (255, 210, 255), (cx - 5, cy), (cx + 5, cy), 1)
+            pygame.draw.line(surf, (255, 210, 255), (cx, cy - 5), (cx, cy + 5), 1)
+        else:
+            pygame.draw.circle(surf, col, (cx, cy), 5)
+            pygame.draw.circle(surf, WHITE, (cx, cy), 2)
 
 
 # ── Explosion ─────────────────────────────────────────────────────────────────
@@ -951,6 +1074,10 @@ class TankBattle:
         vx     = math.cos(rad) * sp
         vy     = -math.sin(rad) * sp
         self.projs.append(Projectile(bx, by, vx, vy, tank.selected, self.cur_idx, self.wind))
+        tank.fire_fx()
+        smoke_dir_x = math.cos(rad) * 0.65
+        smoke_dir_y = -math.sin(rad) * 0.65
+        self.particles.muzzle_smoke(bx, by, smoke_dir_x, smoke_dir_y, count=12)
         self.phase = TurnPhase.FIRING
 
     def _impact(self, proj: Projectile, ix: int, iy: int):
@@ -1192,6 +1319,9 @@ class TankBattle:
             return
         terrain = self._require_terrain()
 
+        for tank in self.players:
+            tank.update_fx()
+
         # AI
         t = self.cur
         if t.is_ai and self.phase not in (TurnPhase.FIRING, TurnPhase.RESULT):
@@ -1255,12 +1385,22 @@ class TankBattle:
     # ── Drawing ───────────────────────────────────────────────────────────────
     def _draw_sky(self, surf):
         play_h = SCREEN_H - HUD_H
+        tsec = pygame.time.get_ticks() / 1000.0
         for y in range(play_h):
             t = y / play_h
             horizon_tint = 0.18 + 0.22 * (1 - abs(t - 0.58))
             base = mix_color(SKY_TOP, SKY_BOT, t)
             tone = mix_color(base, (88, 102, 156), max(0.0, min(0.24, horizon_tint)))
             pygame.draw.line(surf, tone, (0, y), (SCREEN_W, y))
+
+        # Nebula ribbons add depth to the upper atmosphere.
+        for band in range(3):
+            y0 = int(play_h * (0.20 + band * 0.11))
+            wave = 42 + band * 18
+            col = [(62, 94, 168), (96, 106, 186), (110, 132, 206)][band]
+            for x in range(0, SCREEN_W + 10, 10):
+                y = int(y0 + math.sin(x * 0.007 + tsec * (0.22 + band * 0.08)) * wave * 0.25)
+                pygame.draw.line(surf, (*col, ), (x, y), (x, y + 1), 1)
 
         planet_center = (SCREEN_W - 260, 185)
         for radius, alpha in ((92, 34), (64, 70), (44, 176)):
@@ -1297,7 +1437,9 @@ class TankBattle:
             (880, 146, 1.12),
             (1160, 104, 0.88),
         ]
-        for cx, cy, scale in cloud_defs:
+        for idx, (cx, cy, scale) in enumerate(cloud_defs):
+            drift = int((tsec * (8 + idx * 2.5)) % (SCREEN_W + 280))
+            draw_x = (cx + drift) % (SCREEN_W + 280) - 140
             cloud = pygame.Surface((190, 90), pygame.SRCALPHA)
             puff_color = (255, 255, 255, 48)
             highlight = (255, 255, 255, 86)
@@ -1306,7 +1448,14 @@ class TankBattle:
                 pygame.draw.circle(cloud, puff_color, (int(px * scale), int(py * scale)), int(radius * scale))
             for px, py, radius in ((50, 26, 18), (92, 29, 18)):
                 pygame.draw.circle(cloud, highlight, (int(px * scale), int(py * scale)), int(radius * scale))
-            surf.blit(cloud, (cx - int(95 * scale), cy - int(40 * scale)))
+            surf.blit(cloud, (draw_x - int(95 * scale), cy - int(40 * scale)))
+
+        # A subtle atmospheric dust layer near the horizon.
+        dust = pygame.Surface((SCREEN_W, play_h), pygame.SRCALPHA)
+        for y in range(int(play_h * 0.56), play_h, 3):
+            alpha = int(14 + 10 * math.sin(y * 0.015 + tsec * 0.3))
+            pygame.draw.line(dust, (126, 98, 86, max(0, min(34, alpha))), (0, y), (SCREEN_W, y))
+        surf.blit(dust, (0, 0))
 
         rng = random.Random(42)
         for _ in range(64):
@@ -1364,33 +1513,112 @@ class TankBattle:
         self.screen.blit(canvas, (sx, sy))
 
     def _draw_menu(self):
-        self.screen.fill(DARK_GRAY)
-        # Animated dots
-        t = pygame.time.get_ticks() / 1000
-        for i in range(35):
-            bx = int((i * 139 + t * 18) % SCREEN_W)
-            by = int((i * 79  + t * 9 ) % (SCREEN_H - 100))
-            pygame.draw.circle(self.screen, (25, 45, 75), (bx, by), 2)
+        t = pygame.time.get_ticks() / 1000.0
 
-        title = self.fonts["title"].render("TANK  BATTLE", True, YELLOW)
-        sub   = self.fonts["med"].render("Turn-Based Artillery Combat", True, ORANGE)
-        self.screen.blit(title, (SCREEN_W // 2 - title.get_width() // 2, 70))
-        self.screen.blit(sub,   (SCREEN_W // 2 - sub.get_width() // 2, 165))
+        # Deep gradient backdrop
+        top = (8, 16, 36)
+        mid = (14, 28, 58)
+        bot = (20, 16, 26)
+        for y in range(SCREEN_H):
+            p = y / SCREEN_H
+            if p < 0.55:
+                c = mix_color(top, mid, p / 0.55)
+            else:
+                c = mix_color(mid, bot, (p - 0.55) / 0.45)
+            pygame.draw.line(self.screen, c, (0, y), (SCREEN_W, y))
 
+        # Moving spotlights behind the title
+        for i in range(3):
+            phase = t * (0.34 + i * 0.11) + i * 1.9
+            cx = int(SCREEN_W * 0.2 + (SCREEN_W * 0.62) * ((math.sin(phase) + 1) * 0.5))
+            cy = 110 + i * 30
+            radius = 170 - i * 26
+            glow = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
+            pygame.draw.circle(glow, (98, 172, 255, 26 - i * 5), (radius, radius), radius)
+            self.screen.blit(glow, (cx - radius, cy - radius))
+
+        # Metallic skyline silhouettes
+        horizon_y = SCREEN_H - 170
+        ridge = [(0, SCREEN_H), (0, horizon_y)]
+        for x in range(0, SCREEN_W + 20, 20):
+            h = int(horizon_y + math.sin(x * 0.018 + t * 0.45) * 16 + math.sin(x * 0.007 + 1.5) * 26)
+            ridge.append((x, h))
+        ridge.append((SCREEN_W, SCREEN_H))
+        pygame.draw.polygon(self.screen, (17, 28, 50), ridge)
+
+        # Parallax embers/stars
+        for i in range(68):
+            sx = int((i * 157 + t * (11 + (i % 5))) % SCREEN_W)
+            sy = int((i * 83 + t * (5 + (i % 3))) % (SCREEN_H - 150))
+            b = 120 + ((i * 39) % 120)
+            pygame.draw.circle(self.screen, (b, b, min(255, b + 35)), (sx, sy), 1)
+
+        # Side tank silhouettes for theme framing
+        left_tank = [(84, SCREEN_H - 112), (104, SCREEN_H - 154), (164, SCREEN_H - 158), (196, SCREEN_H - 112)]
+        right_tank = [(SCREEN_W - 196, SCREEN_H - 112), (SCREEN_W - 164, SCREEN_H - 158), (SCREEN_W - 104, SCREEN_H - 154), (SCREEN_W - 84, SCREEN_H - 112)]
+        pygame.draw.polygon(self.screen, (34, 44, 68), left_tank)
+        pygame.draw.polygon(self.screen, (34, 44, 68), right_tank)
+        pygame.draw.rect(self.screen, (26, 34, 54), (70, SCREEN_H - 108, 140, 20), border_radius=7)
+        pygame.draw.rect(self.screen, (26, 34, 54), (SCREEN_W - 210, SCREEN_H - 108, 140, 20), border_radius=7)
+        pygame.draw.line(self.screen, (62, 74, 100), (138, SCREEN_H - 146), (222, SCREEN_H - 188), 6)
+        pygame.draw.line(self.screen, (62, 74, 100), (SCREEN_W - 138, SCREEN_H - 146), (SCREEN_W - 222, SCREEN_H - 188), 6)
+
+        # Title plate
+        plaque = pygame.Rect(SCREEN_W // 2 - 360, 52, 720, 158)
+        plaque_shadow = pygame.Surface((plaque.w + 20, plaque.h + 20), pygame.SRCALPHA)
+        pygame.draw.rect(plaque_shadow, (0, 0, 0, 85), plaque_shadow.get_rect(), border_radius=22)
+        self.screen.blit(plaque_shadow, (plaque.x - 10, plaque.y + 8))
+
+        plate = pygame.Surface((plaque.w, plaque.h), pygame.SRCALPHA)
+        pygame.draw.rect(plate, (10, 22, 48, 214), plate.get_rect(), border_radius=18)
+        pygame.draw.rect(plate, (70, 120, 194), plate.get_rect(), 2, border_radius=18)
+        self.screen.blit(plate, plaque.topleft)
+
+        title = self.fonts["title"].render("TANK BATTLE", True, (247, 205, 90))
+        title_glow = self.fonts["title"].render("TANK BATTLE", True, (92, 170, 255))
+        self.screen.blit(title_glow, (SCREEN_W // 2 - title_glow.get_width() // 2 + 2, 78))
+        self.screen.blit(title, (SCREEN_W // 2 - title.get_width() // 2, 74))
+        sub = self.fonts["med"].render("TACTICAL ARTILLERY COMMAND", True, (176, 205, 246))
+        self.screen.blit(sub, (SCREEN_W // 2 - sub.get_width() // 2, 156))
+
+        # Premium-styled menu options
         opts = ["Player vs Player", "Player vs AI", "How to Play", "Quit"]
+        base_y = 262
+        panel_w, panel_h = 520, 62
         for i, opt in enumerate(opts):
+            y = base_y + i * 78
+            rect = pygame.Rect(SCREEN_W // 2 - panel_w // 2, y, panel_w, panel_h)
             sel = i == self.menu_sel
-            col = YELLOW if sel else WHITE
-            pre = "► " if sel else "  "
-            s   = self.fonts["med"].render(pre + opt, True, col)
-            y   = 270 + i * 65
-            if sel:
-                pygame.draw.rect(self.screen, (40, 40, 80),
-                                 (SCREEN_W // 2 - 220, y - 6, 440, 50), border_radius=8)
-            self.screen.blit(s, (SCREEN_W // 2 - s.get_width() // 2, y))
 
-        hint = self.fonts["small"].render("↑↓ Navigate   ENTER Select", True, GRAY)
-        self.screen.blit(hint, (SCREEN_W // 2 - hint.get_width() // 2, SCREEN_H - 36))
+            if sel:
+                pulse = 0.5 + 0.5 * math.sin(t * 5.2)
+                glow = pygame.Surface((rect.w + 36, rect.h + 30), pygame.SRCALPHA)
+                pygame.draw.rect(glow, (90, 186, 255, int(42 + pulse * 40)), glow.get_rect(), border_radius=14)
+                self.screen.blit(glow, (rect.x - 18, rect.y - 15))
+
+            panel = pygame.Surface((rect.w, rect.h), pygame.SRCALPHA)
+            fill = (20, 44, 82, 232) if sel else (13, 25, 48, 212)
+            edge = (126, 212, 255) if sel else (62, 94, 150)
+            pygame.draw.rect(panel, fill, panel.get_rect(), border_radius=10)
+            pygame.draw.rect(panel, edge, panel.get_rect(), 2 if sel else 1, border_radius=10)
+
+            # Inner sheen
+            sheen_alpha = 36 if sel else 18
+            pygame.draw.rect(panel, (196, 220, 255, sheen_alpha), (2, 2, rect.w - 4, 16), border_radius=8)
+            self.screen.blit(panel, rect.topleft)
+
+            prefix = "COMMAND >" if sel else ""
+            label = f"{prefix} {opt}".strip()
+            text_col = (255, 232, 152) if sel else (218, 228, 248)
+            text = self.fonts["med"].render(label, True, text_col)
+            self.screen.blit(text, (rect.centerx - text.get_width() // 2, rect.y + 15))
+
+        # Footer bar
+        footer = pygame.Rect(SCREEN_W // 2 - 300, SCREEN_H - 52, 600, 30)
+        pygame.draw.rect(self.screen, (10, 18, 34), footer, border_radius=6)
+        pygame.draw.rect(self.screen, (56, 86, 134), footer, 1, border_radius=6)
+        hint = self.fonts["small"].render("UP/DOWN Navigate   ENTER Confirm   F11 Fullscreen", True, (150, 176, 214))
+        self.screen.blit(hint, (footer.centerx - hint.get_width() // 2, footer.y + 8))
 
     def _draw_diff_select(self):
         self.screen.fill(DARK_GRAY)
